@@ -1,15 +1,15 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import numpy as np
 
 # Set up page config
 st.set_page_config(page_title="India Index SIP Dashboard", layout="wide")
-st.title("📉 Nifty Index Pullback Tracker — 52-Week Range Discount² Buy Logic")
-st.caption("Checks where each index ETF's current price sits within its 52-week high/low range, turns that "
-           "into a discount score, and allocates your monthly ₹20,000 budget across "
-           "Nifty 50 / Next 50 / Midcap 150 — deeper pullbacks toward the yearly low get disproportionately "
-           "more money, with Next 50 and Midcap 150 favored, and per-segment caps so one index can never eat "
-           "the whole budget.")
+st.title("📈 Final Adaptive Opportunity SIP Strategy")
+st.caption("Scores each index ETF on TWO independent dimensions — how its recent rolling returns compare "
+           "to their own 5-year history, and where today's price sits within its 5-year high/low range — "
+           "then blends them into a single Composite Opportunity Score to allocate your monthly ₹20,000 "
+           "budget across Nifty 50 / Next 50 / Midcap 150.")
 
 # Index -> most liquid NSE-listed ETF proxy (raw indices aren't directly tradable)
 INDEX_ETFS = {
@@ -20,25 +20,44 @@ INDEX_ETFS = {
 
 # ---- Configurable budget parameters ----
 TOTAL_BUDGET = 20000.0   # ₹ hard cap across all three indices combined, this run
+MIN_ALLOCATION = 500.0   # ₹ floor - if a segment's share falls below this, drop it and
+                         # redistribute its money among the remaining eligible segments
 
-# The Range Discount % at which a segment's investment saturates to its own max cap.
-# Discounts deeper than this are simply clipped at the cap; shallower ones scale down
-# smoothly toward that segment's own floor. This is what makes a 5% dip and a 40% dip in
-# the SAME segment land at very different rupee amounts instead of both jumping straight
-# to the cap (or both landing at the same amount).
-REFERENCE_DISCOUNT_PCT = 40.0
+TRADING_DAYS_PER_YEAR = 252
+ROLLING_PERIODS_YEARS = [1, 2, 3, 5]     # the CAGR windows used for the Historical Return Score
+MIN_DISTRIBUTION_POINTS = 30              # need at least this many rolling data points to trust a percentile
 
-# ---- Per-segment floor + cap (min/max share of budget) ----
-# Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 — encoded directly as each
-# segment's own min_share (what it gets the instant it shows ANY discount) and max_share
-# (the ceiling it only reaches once its OWN discount hits REFERENCE_DISCOUNT_PCT). Every
-# active segment scales continuously between its own floor and cap as its own discount
-# deepens - a 5% dip and a 30% dip in the same segment will NOT get the same rupee amount.
+# ---- Per-segment priority weighting + barrier (max share of budget) ----
+# Priority order: Nifty Next 50 > Midcap 150 > Nifty 50.
 SEGMENT_CONFIG = {
-    "Nifty Next 50":    {"min_share": 0.05,  "max_share": 0.60},  # ₹1,000 floor .. ₹12,000 cap
-    "Nifty Midcap 150": {"min_share": 0.04,  "max_share": 0.45},  # ₹800 floor .. ₹9,000 cap
-    "Nifty 50":         {"min_share": 0.025, "max_share": 0.35},  # ₹500 floor .. ₹7,000 cap
+    "Nifty Next 50":    {"weight_multiplier": 1.50, "max_share": 0.60},  # up to ₹12,000
+    "Nifty Midcap 150": {"weight_multiplier": 1.25, "max_share": 0.45},  # up to ₹9,000
+    "Nifty 50":         {"weight_multiplier": 1.00, "max_share": 0.35},  # up to ₹7,000
 }
+
+
+def _rolling_percentile_of_current(close: pd.Series, years: int):
+    """
+    Builds the full historical rolling-CAGR distribution for a given N-year window using
+    ONLY the data we have (5 years fetched), then returns where TODAY's N-year CAGR ranks
+    within that distribution (0-100, lower = today's return is worse than most of history
+    = bigger buying opportunity). Returns None if there isn't enough data to trust the
+    resulting distribution (e.g. the 5-Year window barely fits inside a 5-year fetch, so
+    its "distribution" would only have a handful of points).
+    """
+    window = int(years * TRADING_DAYS_PER_YEAR)
+    if len(close) <= window:
+        return None
+
+    shifted = close.shift(window)
+    cagr_series = ((close / shifted) ** (1.0 / years) - 1.0).dropna()
+
+    if len(cagr_series) < MIN_DISTRIBUTION_POINTS:
+        return None
+
+    current_cagr = cagr_series.iloc[-1]
+    percentile = (cagr_series <= current_cagr).mean() * 100.0
+    return percentile
 
 
 @st.cache_data(ttl=60)  # Caches data for 60 seconds to optimize performance
@@ -47,10 +66,9 @@ def fetch_index_data(index_etfs):
     for name, ticker in index_etfs.items():
         try:
             etf = yf.Ticker(ticker)
-            # Last 1 year of daily prices
-            hist = etf.history(period="1y")
+            hist = etf.history(period="5y")
 
-            if hist.empty:
+            if hist.empty or len(hist) < TRADING_DAYS_PER_YEAR:
                 continue
 
             close = hist['Close']
@@ -58,30 +76,47 @@ def fetch_index_data(index_etfs):
             price_change = current_price - close.iloc[-2]
             pct_change = (price_change / close.iloc[-2]) * 100
 
-            high_52w = close.max()
-            low_52w = close.min()
+            # ---- Step 5-6: 5-Year Price Percentile -> Price Opportunity Score ----
+            high_5y = close.max()
+            low_5y = close.min()
+            span = high_5y - low_5y
+            price_percentile = ((current_price - low_5y) / span * 100.0) if span > 0 else 100.0
+            price_percentile = min(max(price_percentile, 0.0), 100.0)
+            price_opportunity_score = 100.0 - price_percentile
 
-            # Range Position: 100% = at the yearly high, 0% = at the yearly low
-            span = high_52w - low_52w
-            if span > 0:
-                range_position = (current_price - low_52w) / span
+            # ---- Step 2-4: rolling-return percentiles -> Historical Return Score ----
+            period_percentiles = {}
+            for yrs in ROLLING_PERIODS_YEARS:
+                pct = _rolling_percentile_of_current(close, yrs)
+                period_percentiles[f"{yrs}Y"] = pct
+
+            valid_percentiles = [v for v in period_percentiles.values() if v is not None]
+            if valid_percentiles:
+                avg_percentile = sum(valid_percentiles) / len(valid_percentiles)
             else:
-                range_position = 1.0  # no range (flat price) -> treat as "at the high", no discount
-            range_position = min(max(range_position, 0.0), 1.0)  # clip to [0, 1]
+                avg_percentile = 50.0  # neutral fallback if nothing could be computed
+            historical_return_score = 100.0 - avg_percentile
 
-            # Range Discount = 1 - Range Position (closer to the 52W low -> bigger discount)
-            range_discount_pct = (1.0 - range_position) * 100
+            # ---- Step 7: Composite Opportunity Score ----
+            composite_score = 0.5 * historical_return_score + 0.5 * price_opportunity_score
 
-            data_list.append({
+            row = {
                 "Index": name,
                 "Ticker": ticker,
                 "Live Price": round(current_price, 2),
                 "Daily Change": f"{price_change:+.2f} ({pct_change:+.2f}%)",
-                "52W High": round(high_52w, 2),
-                "52W Low": round(low_52w, 2),
-                "Range Position %": round(range_position * 100, 2),
-                "Range Discount %": round(range_discount_pct, 2),
-            })
+                "5Y High": round(high_5y, 2),
+                "5Y Low": round(low_5y, 2),
+                "Price Percentile": round(price_percentile, 1),
+                "Price Opportunity Score": round(price_opportunity_score, 1),
+            }
+            for yrs in ROLLING_PERIODS_YEARS:
+                p = period_percentiles[f"{yrs}Y"]
+                row[f"{yrs}Y Return Percentile"] = round(p, 1) if p is not None else None
+            row["Historical Return Score"] = round(historical_return_score, 1)
+            row["Composite Opportunity Score"] = round(composite_score, 1)
+
+            data_list.append(row)
         except Exception:
             # Catch errors for missing tickers or down network
             continue
@@ -89,83 +124,75 @@ def fetch_index_data(index_etfs):
     return pd.DataFrame(data_list)
 
 
-def allocate_budget(df: pd.DataFrame, total_budget: float,
-                     segment_config: dict, reference_discount_pct: float) -> pd.DataFrame:
+def allocate_budget(df: pd.DataFrame, total_budget: float, min_allocation: float,
+                     segment_config: dict) -> pd.DataFrame:
     """
-    Per-segment floor-to-cap allocation driven by each segment's OWN 52-week range discount:
+    Priority-weighted, capped, squared Composite-Opportunity-Score allocation:
 
-      severity_fraction_i = min( (Range Discount %_i / reference_discount_pct)^2 , 1.0 )
-      target_i             = min_alloc_i + severity_fraction_i * (max_alloc_i - min_alloc_i)
+      weight_i = (Composite Opportunity Score_i)^2 * segment_weight_multiplier_i
 
-    1. Every index has a discount score (0% at the 52W high, up to 100% at the 52W low).
-       A segment is "active" as soon as its discount is > 0.
-    2. Each active segment's target scales SMOOTHLY and MONOTONICALLY between its own floor
-       (min_share * total_budget - what it gets the instant it shows any discount) and its
-       own cap (max_share * total_budget - reached once its discount hits
-       reference_discount_pct). Squaring means the ramp is gentle at first and steep near
-       the cap, so deep corrections are rewarded disproportionately - but critically, this
-       curve depends ONLY on that segment's own discount, not on how discounted the other
-       segments happen to be. A 5% dip and a 30% dip in the same segment will not land at
-       the same amount, and a lone discounted segment no longer jumps straight to its cap.
-    3. Budget fit:
-       - If every active segment's target fits within total_budget, each simply gets its own
-         target; any leftover is reported as uninvested (nothing forces the full budget out
-         the door if the dips aren't deep enough to warrant it).
-       - If targets collectively exceed total_budget (possible since caps can sum past 100%
-         of budget), every active segment is first guaranteed its own floor, then the
-         remaining money is split across segments in proportion to their discretionary need
-         (target_i - min_alloc_i) - so the deeper, more-discounted segments still get
-         priority on the scarce rupees.
-       - If even the floors alone exceed total_budget (rare - all three deeply active),
-         floors themselves are scaled down proportionally.
+    1. Every index has a composite score (0-100), so all three are "active" as long as their
+       score is above 0.
+    2. Active indices split TOTAL_BUDGET proportionally to weight_i — a segment with twice
+       the weight of another gets exactly twice the rupees.
+    3. BARRIER: no segment can receive more than its max_share * TOTAL_BUDGET, regardless of
+       how few segments are active. If a segment's proportional share would exceed its cap,
+       it's fixed at the cap and the remaining budget is re-split among the other active
+       segments (iterated until no cap is violated).
+    4. Any segment whose share still falls below min_allocation is dropped (no buy this month)
+       and its slice is redistributed among the remaining active, uncapped segments.
+    5. If capping leaves money that no active segment is allowed to absorb, that leftover is
+       reported as "Uninvested this month" rather than force-fed into an ineligible segment.
 
-    Returns the FULL input dataframe (every index, even ones with no buy) with
-    "MinAllocation", "MaxAllocation", "SeverityFraction", "Target (₹)", "Invest (₹)" and
-    "Signal" columns.
+    Returns the FULL input dataframe (every index) with an "Invest (₹)" column (0 for
+    excluded indices) and a "Signal" column.
     """
     full = df.copy()
-    full["MinShare"] = full["Index"].map(lambda i: segment_config[i]["min_share"])
+    full["CategoryWeight"] = full["Index"].map(lambda i: segment_config[i]["weight_multiplier"])
     full["MaxShare"] = full["Index"].map(lambda i: segment_config[i]["max_share"])
-    full["MinAllocation"] = (full["MinShare"] * total_budget).round(2)
     full["MaxAllocation"] = (full["MaxShare"] * total_budget).round(2)
-
-    full["SeverityFraction"] = ((full["Range Discount %"] / reference_discount_pct) ** 2).clip(upper=1.0)
-    full["Target (₹)"] = 0.0
+    full["Weight"] = (full["Composite Opportunity Score"] ** 2) * full["CategoryWeight"]
     full["Invest (₹)"] = 0.0
-    full["Signal"] = "⚪ NO BUY (at 52W high)"
+    full["Signal"] = "⚪ NO BUY (zero opportunity score)"
 
-    is_active = full["Range Discount %"] > 0
-    full.loc[is_active, "Target (₹)"] = (
-        full.loc[is_active, "MinAllocation"]
-        + full.loc[is_active, "SeverityFraction"] * (full.loc[is_active, "MaxAllocation"] - full.loc[is_active, "MinAllocation"])
-    ).round(2)
+    working = full[full["Weight"] > 0].copy().reset_index(drop=True)
+    fixed_allocations = {}  # ticker -> capped allocation (₹)
+    pool_budget = total_budget
 
-    active = full[is_active].copy()
-    if not active.empty:
-        total_target = active["Target (₹)"].sum()
+    while not working.empty:
+        total_weight = working["Weight"].sum()
+        working["Invest (₹)"] = (working["Weight"] / total_weight) * pool_budget
 
-        if total_target <= total_budget + 1e-6:
-            # Budget comfortably covers every segment's own floor-to-cap target.
-            final_invest = active["Target (₹)"]
-        else:
-            sum_min = active["MinAllocation"].sum()
-            if sum_min >= total_budget:
-                # Even guaranteeing every floor doesn't fit - scale floors down proportionally,
-                # favoring the more severe dips slightly via severity-weighted scaling.
-                weight = active["SeverityFraction"].clip(lower=0.01)
-                final_invest = active["MinAllocation"] * (total_budget * weight / (active["MinAllocation"] * weight).sum())
-            else:
-                discretionary_pool = total_budget - sum_min
-                discretionary_need = active["Target (₹)"] - active["MinAllocation"]
-                total_need = discretionary_need.sum()
-                if total_need > 1e-9:
-                    disc_scale = discretionary_pool / total_need
-                else:
-                    disc_scale = 0.0
-                final_invest = active["MinAllocation"] + discretionary_need * disc_scale
+        # --- Enforce per-segment cap (barrier) ---
+        over_cap = working[working["Invest (₹)"] > working["MaxAllocation"] + 1e-6]
+        if not over_cap.empty:
+            for _, row in over_cap.iterrows():
+                fixed_allocations[row["Ticker"]] = row["MaxAllocation"]
+            pool_budget = total_budget - sum(fixed_allocations.values())
+            working = working[~working["Ticker"].isin(fixed_allocations.keys())].reset_index(drop=True)
+            continue
 
-        full.loc[active.index, "Invest (₹)"] = final_invest.round(2)
-        full.loc[active.index, "Signal"] = "🟢 BUY"
+        # --- Enforce minimum allocation floor ---
+        below_min = working[working["Invest (₹)"] < min_allocation]
+        if not below_min.empty and len(working) > 1:
+            working = working[working["Invest (₹)"] >= min_allocation].reset_index(drop=True)
+            continue
+
+        break
+
+    # Combine capped + final proportional allocations
+    for _, row in working.iterrows():
+        fixed_allocations[row["Ticker"]] = round(row["Invest (₹)"], 2)
+
+    active_tickers = set(full.loc[full["Weight"] > 0, "Ticker"])
+    bought_tickers = set(t for t, amt in fixed_allocations.items() if amt > 0)
+    dropped_for_min = active_tickers - bought_tickers
+
+    for ticker, amt in fixed_allocations.items():
+        full.loc[full["Ticker"] == ticker, "Invest (₹)"] = round(amt, 2)
+        full.loc[full["Ticker"] == ticker, "Signal"] = "🟢 BUY"
+
+    full.loc[full["Ticker"].isin(dropped_for_min), "Signal"] = "⚪ NO BUY (below min allocation)"
 
     return full.sort_values("Invest (₹)", ascending=False).reset_index(drop=True)
 
@@ -179,35 +206,36 @@ with col2:
     st.metric("Total budget", f"₹{TOTAL_BUDGET:,.0f}")
 
 # Fetch and build data layout
-with st.spinner("Fetching live market data..."):
+with st.spinner("Fetching 5 years of market data and computing rolling percentiles..."):
     raw_df = fetch_index_data(INDEX_ETFS)
 
 if not raw_df.empty:
-    df = allocate_budget(raw_df, TOTAL_BUDGET, SEGMENT_CONFIG, REFERENCE_DISCOUNT_PCT)
+    df = allocate_budget(raw_df, TOTAL_BUDGET, MIN_ALLOCATION, SEGMENT_CONFIG)
     buys = df[df["Invest (₹)"] > 0]
     skipped = len(df) - len(buys)
     total_deploy = buys["Invest (₹)"].sum() if not buys.empty else 0.0
     uninvested = max(TOTAL_BUDGET - total_deploy, 0)
 
     if buys.empty:
-        st.warning("Every index is currently trading right at (or above) its 52-week high. No buys this "
-                   "month — full details for all indices are shown below.")
+        st.warning("No index currently has a positive Composite Opportunity Score. No buys this month — "
+                   "full details for all indices are shown below.")
     else:
-        deep_dips = (df["Range Discount %"] >= 50).sum()
+        strong_opportunity = (df["Composite Opportunity Score"] >= 70).sum()
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total to deploy this run", f"₹{total_deploy:,.2f}", delta=f"of ₹{TOTAL_BUDGET:,.0f} budget")
         m2.metric("Uninvested (barrier/carry forward)", f"₹{uninvested:,.2f}")
         m3.metric("Indices in this month's buy", f"{len(buys)}/{len(df)}")
-        m4.metric("Deep dips (≥50% off 52W high)", int(deep_dips))
+        m4.metric("Strong opportunities (score ≥70)", int(strong_opportunity))
 
         if skipped:
-            st.caption("ℹ️ Excluded index(es) are sitting exactly at their 52-week high (zero discount, "
-                       "no buy signal this run).")
+            st.caption(f"ℹ️ {skipped} index(es) excluded — either a zero/negative opportunity score, "
+                       f"their share fell below the ₹{MIN_ALLOCATION:,.0f} minimum, or the active segment(s) "
+                       f"hit their per-segment barrier and the rest is left uninvested rather than forced in.")
 
     st.divider()
 
-    # ---------------- Mobile-friendly card layout (replaces a wide table) ----------------
+    # ---------------- Mobile-friendly card layout ----------------
     st.subheader("This month's buy plan")
 
     max_invest = df["Invest (₹)"].max()
@@ -231,62 +259,65 @@ if not raw_df.empty:
                     f"₹{invest_amt:,.2f}</div>",
                     unsafe_allow_html=True,
                 )
-                st.caption(f"Range: ₹{row['MinAllocation']:,.0f} → ₹{row['MaxAllocation']:,.0f}")
+                st.caption(f"Cap: ₹{row['MaxAllocation']:,.0f} ({int(row['MaxShare']*100)}% barrier)")
 
-            d1, d2, d3, d4 = st.columns(4)
+            d1, d2, d3 = st.columns(3)
             d1.metric("Price", f"₹{row['Live Price']:,.2f}", row["Daily Change"])
-            d2.metric("52W High", f"₹{row['52W High']:,.2f}")
-            d3.metric("52W Low", f"₹{row['52W Low']:,.2f}")
-            d4.metric("Range Discount", f"{row['Range Discount %']:.1f}%")
+            d2.metric("Composite Score", f"{row['Composite Opportunity Score']:.1f}")
+            d3.metric("Price Opp. Score", f"{row['Price Opportunity Score']:.1f}")
 
-            if row["Range Discount %"] > 0:
-                st.progress(min(row["SeverityFraction"], 1.0),
-                            text=f"Floor → cap progress: {row['SeverityFraction']*100:.0f}% of the way "
-                                 f"from ₹{row['MinAllocation']:,.0f} to ₹{row['MaxAllocation']:,.0f}")
-            else:
-                st.progress(0.0, text="No discount — sitting at/near the 52-week high")
+            with st.expander("Score breakdown"):
+                b1, b2, b3 = st.columns(3)
+                b1.metric("5Y High / Low", f"₹{row['5Y High']:,.0f} / ₹{row['5Y Low']:,.0f}")
+                b2.metric("Price Percentile", f"{row['Price Percentile']:.1f}%")
+                b3.metric("Historical Return Score", f"{row['Historical Return Score']:.1f}")
+
+                r1, r2, r3, r4 = st.columns(4)
+                for col, yrs in zip([r1, r2, r3, r4], ROLLING_PERIODS_YEARS):
+                    val = row[f"{yrs}Y Return Percentile"]
+                    col.metric(f"{yrs}Y Return %ile", f"{val:.1f}%" if val is not None else "n/a")
 
     st.divider()
-    st.subheader("📌 How the floor-to-cap, 52-week-range allocation works")
+    st.subheader("📌 How the Final Adaptive Opportunity Strategy works")
     st.markdown(
         f"""
-        Each segment now scales **independently** along its own ₹ range as soon as it shows any
-        discount — a shallow dip lands near that segment's floor, a deep dip climbs smoothly
-        toward its own cap, and no segment ever jumps straight to its cap just because it
-        happens to be the only one discounted.
-
-        - **Range Position = (Current Price − 52W Low) / (52W High − 52W Low)** — 100% means
-          trading at the yearly high, 0% means trading at the yearly low.
-        - **Range Discount = 1 − Range Position** — the closer an index sits to its 52-week low,
-          the larger its discount score.
-        - **Each segment has its own floor and cap**, set as a share of the ₹{TOTAL_BUDGET:,.0f}
-          budget: Nifty Next 50 ₹1,000 → ₹12,000, Nifty Midcap 150 ₹800 → ₹9,000, Nifty 50 ₹500 →
-          ₹7,000. The floor is what it gets the instant it dips at all; the cap is the ceiling it
-          only reaches at a deep correction.
-        - **Severity fraction = min((Range Discount% / {REFERENCE_DISCOUNT_PCT:.0f}%)², 1.0)** — a
-          segment's own discount is compared only to itself, not to how discounted the other
-          segments are. Squaring means the ramp is gentle for small dips and steep as the
-          discount deepens, saturating to 1.0 (full cap) once the discount reaches
-          **{REFERENCE_DISCOUNT_PCT:.0f}%** off the 52-week high.
-        - **Target (₹) = floor + severity fraction × (cap − floor)**, computed independently per
-          segment — so a 5% dip and a 30% dip in the *same* segment land at very different rupee
-          amounts.
-        - **Budget fit:** if every active segment's target fits within ₹{TOTAL_BUDGET:,.0f}, each
-          simply gets its own target and any leftover stays uninvested. If targets add up to more
-          than the budget (possible since caps can sum past 100%), every active segment is first
-          guaranteed its own floor, then the remaining money is split in proportion to how much
-          *more* than their floor they were asking for — so the deeper corrections still get
-          priority on the scarce discretionary rupees.
-        - The view above always shows every segment's current price, 52-week high/low, range
-          discount%, and its floor→cap progress bar — even in months with zero buys.
+        - **Historical Return Score** — for each of the 1Y/2Y/3Y/5Y rolling CAGR windows, we
+          build the full historical distribution of that rolling return using the 5 years of
+          data fetched, then find where TODAY's rolling return ranks (its percentile). We
+          average those percentiles across the four windows and invert:
+          **Historical Return Score = 100 − average percentile**. A low percentile (today's
+          return is worse than most of its own history) means a HIGH score — a bigger
+          opportunity.
+        - **Price Opportunity Score** — **Price Percentile** = where today's price sits between
+          the 5-year low (0%) and 5-year high (100%). **Price Opportunity Score = 100 − Price
+          Percentile**, so a price near its 5-year low scores close to 100.
+        - **Composite Opportunity Score = 0.5 × Historical Return Score + 0.5 × Price
+          Opportunity Score** — blends "returns have been weak lately" with "price is cheap
+          relative to its own 5-year range."
+        - **weight = (Composite Opportunity Score)² × segment priority multiplier** — squaring
+          rewards stronger composite opportunities disproportionately, and the multiplier tilts
+          the split toward Nifty Next 50 (1.5x) > Nifty Midcap 150 (1.25x) > Nifty 50 (1.0x).
+        - **Proportional split** — the ₹{TOTAL_BUDGET:,.0f} budget is divided across active
+          segments strictly in proportion to weight_i.
+        - **Barrier / cap per segment** — Nifty Next 50 up to 60% (₹12,000), Midcap 150 up to
+          45% (₹9,000), Nifty 50 up to 35% (₹7,000). Any money a capped segment can't absorb is
+          re-split among the other active segments first; only if none has a signal does it stay
+          **uninvested** for the month.
+        - Segments whose computed share falls below **₹{MIN_ALLOCATION:,.0f}** are dropped and
+          redistributed the same way.
+        - **Caveat on the 5-Year rolling return window:** with only 5 years of price history
+          fetched, the 5-Year rolling CAGR has almost no room to build a meaningful historical
+          distribution (you'd need 10 years of data for that). When a window's distribution has
+          too few points to trust, it's excluded from the average (shown as "n/a") rather than
+          silently skewing the score.
         """
     )
 
     st.caption(
         "Note: these are the most liquid NSE-listed ETF proxies for each index "
         "(NIFTYBEES, JUNIORBEES, MID150BEES). If you invest via direct mutual fund "
-        "plans (e.g. UTI/Motilal) rather than these ETFs, 52-week ranges will track "
-        "closely but not identically to these prices."
+        "plans (e.g. UTI/Motilal) rather than these ETFs, historical returns and 5-year "
+        "ranges will track closely but not identically to these prices."
     )
 else:
     st.error("Unable to load data. Please check your internet connection or try again.")
