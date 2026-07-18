@@ -19,7 +19,7 @@ INDEX_ETFS = {
 }
 
 # ---- Configurable budget parameters ----
-TOTAL_BUDGET = 20000.0   # ₹ hard cap across all three indices combined, this run
+TOTAL_BUDGET = 5000   # ₹ hard cap across all three indices combined, this run
 
 # ---- Per-segment floor + cap (min/max share of budget) ----
 # Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 - encoded as each segment's own
