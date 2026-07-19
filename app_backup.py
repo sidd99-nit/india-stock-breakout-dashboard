@@ -1,15 +1,15 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import numpy as np
 
 # Set up page config
 st.set_page_config(page_title="India Index SIP Dashboard", layout="wide")
-st.title("📉 Nifty Index Pullback Tracker — 52-Week Range Discount² Buy Logic")
-st.caption("Checks where each index ETF's current price sits within its 52-week high/low range, turns that "
-           "into a discount score, and allocates your monthly ₹20,000 budget across "
-           "Nifty 50 / Next 50 / Midcap 150 — deeper pullbacks toward the yearly low get disproportionately "
-           "more money, with Next 50 and Midcap 150 favored, and per-segment caps so one index can never eat "
-           "the whole budget.")
+st.title("🪜 Yearly-Low AVWAP Staircase Strategy")
+st.caption("Anchors a Volume-Weighted Average Price at each of the last 6 calendar years' lowest price "
+           "(same anchoring rule as the 'Yearly-Low AVWAPs' TradingView indicator) — every additional line "
+           "price is currently below bumps your monthly ₹20,000 allocation up a step, toward each segment's "
+           "cap.")
 
 # Index -> most liquid NSE-listed ETF proxy (raw indices aren't directly tradable)
 INDEX_ETFS = {
@@ -19,38 +19,72 @@ INDEX_ETFS = {
 }
 
 # ---- Configurable budget parameters ----
-TOTAL_BUDGET = 20000.0   # ₹ hard cap across all three indices combined, this run
-
-# The Range Discount % at which a segment's investment saturates to its own max cap.
-# Discounts deeper than this are simply clipped at the cap; shallower ones scale down
-# smoothly toward that segment's own floor. This is what makes a 5% dip and a 40% dip in
-# the SAME segment land at very different rupee amounts instead of both jumping straight
-# to the cap (or both landing at the same amount).
-REFERENCE_DISCOUNT_PCT = 40.0
+TOTAL_BUDGET = 5000   # ₹ hard cap across all three indices combined, this run
 
 # ---- Per-segment floor + cap (min/max share of budget) ----
-# Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 — encoded directly as each
-# segment's own min_share (what it gets the instant it shows ANY discount) and max_share
-# (the ceiling it only reaches once its OWN discount hits REFERENCE_DISCOUNT_PCT). Every
-# active segment scales continuously between its own floor and cap as its own discount
-# deepens - a 5% dip and a 30% dip in the same segment will NOT get the same rupee amount.
+# Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 - encoded as each segment's own
+# floor (what it gets the moment even ONE AVWAP line is breached) and cap (reached once
+# price is below EVERY available line).
 SEGMENT_CONFIG = {
     "Nifty Next 50":    {"min_share": 0.05,  "max_share": 0.60},  # ₹1,000 floor .. ₹12,000 cap
     "Nifty Midcap 150": {"min_share": 0.04,  "max_share": 0.45},  # ₹800 floor .. ₹9,000 cap
     "Nifty 50":         {"min_share": 0.025, "max_share": 0.35},  # ₹500 floor .. ₹7,000 cap
 }
 
+# ---- Yearly-low AVWAP config (mirrors the "Yearly-Low AVWAPs" Pine Script indicator) ----
+NUM_YEARS = 6              # current year + up to 5 prior years, same max as the indicator
+LOOKBACK_PERIOD = "7y"     # fetch a little extra so the oldest year's anchor has full context
 
-@st.cache_data(ttl=60)  # Caches data for 60 seconds to optimize performance
-def fetch_index_data(index_etfs):
-    data_list = []
+YEAR_LABELS_AGO = ["Current Year", "1 Year Ago", "2 Years Ago", "3 Years Ago", "4 Years Ago", "5 Years Ago"]
+
+
+def get_yearly_low_anchors(df: pd.DataFrame, num_years: int = NUM_YEARS) -> list:
+    """
+    For each of the last `num_years` calendar years (current year back to current_year -
+    num_years + 1), find that year's lowest LOW price and the first bar that touched it -
+    exactly the anchor rule used by the "Yearly-Low AVWAPs" indicator. Returns oldest-first.
+    """
+    current_year = df.index[-1].year
+    target_years = [current_year - i for i in range(num_years)]
+    anchors = []
+    for yr in target_years:
+        year_mask = df.index.year == yr
+        if not year_mask.any():
+            continue
+        year_data = df[year_mask]
+        low_val = year_data['Low'].min()
+        anchor_date = year_data[year_data['Low'] == low_val].index[0]  # first occurrence
+        anchor_idx = df.index.get_loc(anchor_date)
+        anchors.append({'year': yr, 'date': anchor_date, 'idx': anchor_idx, 'low_price': low_val})
+    return sorted(anchors, key=lambda a: a['date'])
+
+
+def compute_avwap_series(df: pd.DataFrame, anchor_idx: int) -> pd.Series:
+    """
+    Volume-weighted average price from the anchor bar to today. Falls back to an equal-weight
+    (TWAP) average if volume is missing/zero for the window - thin ETF volume shouldn't
+    silently produce a wrong AVWAP.
+    """
+    sub = df.iloc[anchor_idx:]
+    typical_price = (sub['High'] + sub['Low'] + sub['Close']) / 3.0
+    vol = sub['Volume']
+    weight = vol.fillna(0) if vol.sum() > 0 else pd.Series(1.0, index=sub.index)
+    cum_weight = weight.cumsum().replace(0, np.nan)
+    return ((typical_price * weight).cumsum() / cum_weight).ffill()
+
+
+@st.cache_data(ttl=300)
+def fetch_and_score(index_etfs: dict):
+    rows = []
+    anchor_tables = {}
+    full_history = {}
+
     for name, ticker in index_etfs.items():
         try:
             etf = yf.Ticker(ticker)
-            # Last 1 year of daily prices
-            hist = etf.history(period="1y")
+            hist = etf.history(period=LOOKBACK_PERIOD)
 
-            if hist.empty:
+            if hist.empty or len(hist) < 200:
                 continue
 
             close = hist['Close']
@@ -58,70 +92,70 @@ def fetch_index_data(index_etfs):
             price_change = current_price - close.iloc[-2]
             pct_change = (price_change / close.iloc[-2]) * 100
 
-            high_52w = close.max()
-            low_52w = close.min()
+            anchors = get_yearly_low_anchors(hist, NUM_YEARS)
+            total_lines = len(anchors)
 
-            # Range Position: 100% = at the yearly high, 0% = at the yearly low
-            span = high_52w - low_52w
-            if span > 0:
-                range_position = (current_price - low_52w) / span
-            else:
-                range_position = 1.0  # no range (flat price) -> treat as "at the high", no discount
-            range_position = min(max(range_position, 0.0), 1.0)  # clip to [0, 1]
+            breached_count = 0
+            anchor_details = []
+            for a in anchors:
+                avwap_series = compute_avwap_series(hist, a['idx'])
+                avwap_value = avwap_series.iloc[-1]
+                is_below = current_price < avwap_value
+                discount_pct = ((avwap_value - current_price) / avwap_value * 100.0) if is_below else 0.0
+                if is_below:
+                    breached_count += 1
+                anchor_details.append({
+                    "Year": a['year'],
+                    "Anchor Date": a['date'].date().isoformat(),
+                    "Year Low": round(a['low_price'], 2),
+                    "AVWAP Today": round(avwap_value, 2),
+                    "Status": "🔴 Price Below (line acts as resistance)" if is_below else "🟢 Price Above (reclaimed)",
+                    "Discount %": round(discount_pct, 2),
+                })
 
-            # Range Discount = 1 - Range Position (closer to the 52W low -> bigger discount)
-            range_discount_pct = (1.0 - range_position) * 100
+            breached_fraction = (breached_count / total_lines) if total_lines > 0 else 0.0
+            avg_discount = (
+                sum(a["Discount %"] for a in anchor_details if a["Status"].startswith("🔴")) / breached_count
+                if breached_count > 0 else 0.0
+            )
 
-            data_list.append({
+            rows.append({
                 "Index": name,
                 "Ticker": ticker,
                 "Live Price": round(current_price, 2),
                 "Daily Change": f"{price_change:+.2f} ({pct_change:+.2f}%)",
-                "52W High": round(high_52w, 2),
-                "52W Low": round(low_52w, 2),
-                "Range Position %": round(range_position * 100, 2),
-                "Range Discount %": round(range_discount_pct, 2),
+                "Lines Breached": breached_count,
+                "Total Lines": total_lines,
+                "Breached Fraction": round(breached_fraction, 3),
+                "Avg Discount Below Breached Lines %": round(avg_discount, 2),
             })
+            anchor_tables[name] = anchor_details
+            full_history[name] = hist[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
+
         except Exception:
-            # Catch errors for missing tickers or down network
             continue
 
-    return pd.DataFrame(data_list)
+    return pd.DataFrame(rows), anchor_tables, full_history
 
 
-def allocate_budget(df: pd.DataFrame, total_budget: float,
-                     segment_config: dict, reference_discount_pct: float) -> pd.DataFrame:
+def allocate_budget(df: pd.DataFrame, total_budget: float, segment_config: dict) -> pd.DataFrame:
     """
-    Per-segment floor-to-cap allocation driven by each segment's OWN 52-week range discount:
+    Per-segment floor-to-cap STAIRCASE allocation driven by how many yearly-low AVWAP lines
+    price is currently below:
 
-      severity_fraction_i = min( (Range Discount %_i / reference_discount_pct)^2 , 1.0 )
-      target_i             = min_alloc_i + severity_fraction_i * (max_alloc_i - min_alloc_i)
+      target_i = floor_i + (Lines Breached_i / Total Lines_i) * (cap_i - floor_i)
 
-    1. Every index has a discount score (0% at the 52W high, up to 100% at the 52W low).
-       A segment is "active" as soon as its discount is > 0.
-    2. Each active segment's target scales SMOOTHLY and MONOTONICALLY between its own floor
-       (min_share * total_budget - what it gets the instant it shows any discount) and its
-       own cap (max_share * total_budget - reached once its discount hits
-       reference_discount_pct). Squaring means the ramp is gentle at first and steep near
-       the cap, so deep corrections are rewarded disproportionately - but critically, this
-       curve depends ONLY on that segment's own discount, not on how discounted the other
-       segments happen to be. A 5% dip and a 30% dip in the same segment will not land at
-       the same amount, and a lone discounted segment no longer jumps straight to its cap.
-    3. Budget fit:
-       - If every active segment's target fits within total_budget, each simply gets its own
-         target; any leftover is reported as uninvested (nothing forces the full budget out
-         the door if the dips aren't deep enough to warrant it).
-       - If targets collectively exceed total_budget (possible since caps can sum past 100%
-         of budget), every active segment is first guaranteed its own floor, then the
-         remaining money is split across segments in proportion to their discretionary need
-         (target_i - min_alloc_i) - so the deeper, more-discounted segments still get
-         priority on the scarce rupees.
-       - If even the floors alone exceed total_budget (rare - all three deeply active),
-         floors themselves are scaled down proportionally.
+    Every additional line breached bumps that segment's investment up one step toward its own
+    cap - independent of how many lines the OTHER segments have breached. A segment below only
+    1 of 6 lines lands near its floor; a segment below all 6 lands at its cap.
 
-    Returns the FULL input dataframe (every index, even ones with no buy) with
-    "MinAllocation", "MaxAllocation", "SeverityFraction", "Target (₹)", "Invest (₹)" and
-    "Signal" columns.
+    Budget fit:
+      - If every active segment's target fits within total_budget, each gets its own target;
+        leftover is left uninvested.
+      - If targets collectively exceed total_budget, every active segment is first guaranteed
+        its own floor, then the remaining money is split in proportion to discretionary need
+        (target_i - floor_i) - segments with more lines breached still get priority.
+      - If even the floors alone exceed the budget, floors are scaled down proportionally.
     """
     full = df.copy()
     full["MinShare"] = full["Index"].map(lambda i: segment_config[i]["min_share"])
@@ -129,15 +163,14 @@ def allocate_budget(df: pd.DataFrame, total_budget: float,
     full["MinAllocation"] = (full["MinShare"] * total_budget).round(2)
     full["MaxAllocation"] = (full["MaxShare"] * total_budget).round(2)
 
-    full["SeverityFraction"] = ((full["Range Discount %"] / reference_discount_pct) ** 2).clip(upper=1.0)
     full["Target (₹)"] = 0.0
     full["Invest (₹)"] = 0.0
-    full["Signal"] = "⚪ NO BUY (at 52W high)"
+    full["Signal"] = "⚪ NO BUY (0 lines breached)"
 
-    is_active = full["Range Discount %"] > 0
+    is_active = full["Lines Breached"] > 0
     full.loc[is_active, "Target (₹)"] = (
         full.loc[is_active, "MinAllocation"]
-        + full.loc[is_active, "SeverityFraction"] * (full.loc[is_active, "MaxAllocation"] - full.loc[is_active, "MinAllocation"])
+        + full.loc[is_active, "Breached Fraction"] * (full.loc[is_active, "MaxAllocation"] - full.loc[is_active, "MinAllocation"])
     ).round(2)
 
     active = full[is_active].copy()
@@ -145,23 +178,17 @@ def allocate_budget(df: pd.DataFrame, total_budget: float,
         total_target = active["Target (₹)"].sum()
 
         if total_target <= total_budget + 1e-6:
-            # Budget comfortably covers every segment's own floor-to-cap target.
             final_invest = active["Target (₹)"]
         else:
             sum_min = active["MinAllocation"].sum()
             if sum_min >= total_budget:
-                # Even guaranteeing every floor doesn't fit - scale floors down proportionally,
-                # favoring the more severe dips slightly via severity-weighted scaling.
-                weight = active["SeverityFraction"].clip(lower=0.01)
+                weight = active["Breached Fraction"].clip(lower=0.01)
                 final_invest = active["MinAllocation"] * (total_budget * weight / (active["MinAllocation"] * weight).sum())
             else:
                 discretionary_pool = total_budget - sum_min
                 discretionary_need = active["Target (₹)"] - active["MinAllocation"]
                 total_need = discretionary_need.sum()
-                if total_need > 1e-9:
-                    disc_scale = discretionary_pool / total_need
-                else:
-                    disc_scale = 0.0
+                disc_scale = (discretionary_pool / total_need) if total_need > 1e-9 else 0.0
                 final_invest = active["MinAllocation"] + discretionary_need * disc_scale
 
         full.loc[active.index, "Invest (₹)"] = final_invest.round(2)
@@ -178,36 +205,30 @@ with col1:
 with col2:
     st.metric("Total budget", f"₹{TOTAL_BUDGET:,.0f}")
 
-# Fetch and build data layout
-with st.spinner("Fetching live market data..."):
-    raw_df = fetch_index_data(INDEX_ETFS)
+with st.spinner("Fetching data, anchoring VWAPs at each year's low..."):
+    raw_df, anchor_tables, full_history = fetch_and_score(INDEX_ETFS)
 
 if not raw_df.empty:
-    df = allocate_budget(raw_df, TOTAL_BUDGET, SEGMENT_CONFIG, REFERENCE_DISCOUNT_PCT)
+    df = allocate_budget(raw_df, TOTAL_BUDGET, SEGMENT_CONFIG)
     buys = df[df["Invest (₹)"] > 0]
     skipped = len(df) - len(buys)
     total_deploy = buys["Invest (₹)"].sum() if not buys.empty else 0.0
     uninvested = max(TOTAL_BUDGET - total_deploy, 0)
 
     if buys.empty:
-        st.warning("Every index is currently trading right at (or above) its 52-week high. No buys this "
+        st.warning("Every index is currently trading above ALL of its yearly-low AVWAP lines. No buys this "
                    "month — full details for all indices are shown below.")
     else:
-        deep_dips = (df["Range Discount %"] >= 50).sum()
-
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2, m3 = st.columns(3)
         m1.metric("Total to deploy this run", f"₹{total_deploy:,.2f}", delta=f"of ₹{TOTAL_BUDGET:,.0f} budget")
-        m2.metric("Uninvested (barrier/carry forward)", f"₹{uninvested:,.2f}")
+        m2.metric("Uninvested (carry forward)", f"₹{uninvested:,.2f}")
         m3.metric("Indices in this month's buy", f"{len(buys)}/{len(df)}")
-        m4.metric("Deep dips (≥50% off 52W high)", int(deep_dips))
 
         if skipped:
-            st.caption("ℹ️ Excluded index(es) are sitting exactly at their 52-week high (zero discount, "
-                       "no buy signal this run).")
+            st.caption("ℹ️ Excluded index(es) are trading above every one of their detected yearly-low "
+                       "AVWAP lines — no rungs breached, so no buy signal this run.")
 
     st.divider()
-
-    # ---------------- Mobile-friendly card layout (replaces a wide table) ----------------
     st.subheader("This month's buy plan")
 
     max_invest = df["Invest (₹)"].max()
@@ -233,60 +254,79 @@ if not raw_df.empty:
                 )
                 st.caption(f"Range: ₹{row['MinAllocation']:,.0f} → ₹{row['MaxAllocation']:,.0f}")
 
-            d1, d2, d3, d4 = st.columns(4)
+            d1, d2, d3 = st.columns(3)
             d1.metric("Price", f"₹{row['Live Price']:,.2f}", row["Daily Change"])
-            d2.metric("52W High", f"₹{row['52W High']:,.2f}")
-            d3.metric("52W Low", f"₹{row['52W Low']:,.2f}")
-            d4.metric("Range Discount", f"{row['Range Discount %']:.1f}%")
+            d2.metric("Rungs Breached", f"{row['Lines Breached']} / {row['Total Lines']}")
+            d3.metric("Avg Discount (breached lines)", f"{row['Avg Discount Below Breached Lines %']:.1f}%")
 
-            if row["Range Discount %"] > 0:
-                st.progress(min(row["SeverityFraction"], 1.0),
-                            text=f"Floor → cap progress: {row['SeverityFraction']*100:.0f}% of the way "
-                                 f"from ₹{row['MinAllocation']:,.0f} to ₹{row['MaxAllocation']:,.0f}")
+            if row["Total Lines"] > 0:
+                st.progress(row["Lines Breached"] / row["Total Lines"],
+                            text=f"Staircase progress: {row['Lines Breached']}/{row['Total Lines']} rungs "
+                                 f"→ ₹{row['Invest (₹)']:,.0f} of ₹{row['MinAllocation']:,.0f}–₹{row['MaxAllocation']:,.0f} range")
+
+            anchors = anchor_tables.get(row["Index"], [])
+            if anchors:
+                with st.expander(f"Yearly-low AVWAP breakdown ({len(anchors)} lines)"):
+                    st.dataframe(pd.DataFrame(anchors), use_container_width=True, hide_index=True)
+
+                    st.markdown("**Staircase preview** — what this segment would invest at each rung:")
+                    floor_amt = row["MinAllocation"]
+                    cap_amt = row["MaxAllocation"]
+                    total_lines = row["Total Lines"]
+                    preview_rows = []
+                    for rung in range(0, total_lines + 1):
+                        if rung == 0:
+                            amt = 0.0
+                        else:
+                            fraction = rung / total_lines
+                            amt = floor_amt + fraction * (cap_amt - floor_amt)
+                        preview_rows.append({
+                            "Rungs Breached": f"{rung} / {total_lines}",
+                            "Investment (₹)": round(amt, 2),
+                            "This is current level": "👉" if rung == row["Lines Breached"] else "",
+                        })
+                    st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
+                    st.caption("This preview shows each rung's standalone target for this segment. The "
+                               "actual amount above may be lower if the budget is being squeezed across "
+                               "multiple deeply-discounted segments at once (see the allocation section below).")
             else:
-                st.progress(0.0, text="No discount — sitting at/near the 52-week high")
+                st.caption("No yearly-low anchors could be detected for this index.")
 
     st.divider()
-    st.subheader("📌 How the floor-to-cap, 52-week-range allocation works")
+    st.subheader("📌 How the yearly-low AVWAP staircase works")
     st.markdown(
         f"""
-        Each segment now scales **independently** along its own ₹ range as soon as it shows any
-        discount — a shallow dip lands near that segment's floor, a deep dip climbs smoothly
-        toward its own cap, and no segment ever jumps straight to its cap just because it
-        happens to be the only one discounted.
-
-        - **Range Position = (Current Price − 52W Low) / (52W High − 52W Low)** — 100% means
-          trading at the yearly high, 0% means trading at the yearly low.
-        - **Range Discount = 1 − Range Position** — the closer an index sits to its 52-week low,
-          the larger its discount score.
-        - **Each segment has its own floor and cap**, set as a share of the ₹{TOTAL_BUDGET:,.0f}
-          budget: Nifty Next 50 ₹1,000 → ₹12,000, Nifty Midcap 150 ₹800 → ₹9,000, Nifty 50 ₹500 →
-          ₹7,000. The floor is what it gets the instant it dips at all; the cap is the ceiling it
-          only reaches at a deep correction.
-        - **Severity fraction = min((Range Discount% / {REFERENCE_DISCOUNT_PCT:.0f}%)², 1.0)** — a
-          segment's own discount is compared only to itself, not to how discounted the other
-          segments are. Squaring means the ramp is gentle for small dips and steep as the
-          discount deepens, saturating to 1.0 (full cap) once the discount reaches
-          **{REFERENCE_DISCOUNT_PCT:.0f}%** off the 52-week high.
-        - **Target (₹) = floor + severity fraction × (cap − floor)**, computed independently per
-          segment — so a 5% dip and a 30% dip in the *same* segment land at very different rupee
-          amounts.
-        - **Budget fit:** if every active segment's target fits within ₹{TOTAL_BUDGET:,.0f}, each
-          simply gets its own target and any leftover stays uninvested. If targets add up to more
-          than the budget (possible since caps can sum past 100%), every active segment is first
-          guaranteed its own floor, then the remaining money is split in proportion to how much
-          *more* than their floor they were asking for — so the deeper corrections still get
-          priority on the scarce discretionary rupees.
-        - The view above always shows every segment's current price, 52-week high/low, range
-          discount%, and its floor→cap progress bar — even in months with zero buys.
+        - **Anchors**: for each of the last **{NUM_YEARS} calendar years** (this year back
+          through {NUM_YEARS - 1} years ago), find that year's single lowest price and the
+          first bar that touched it — exactly the anchoring rule used by the "Yearly-Low
+          AVWAPs" indicator. Each anchor gets its own Volume-Weighted Average Price computed
+          from that bar all the way to today.
+        - **Every time price goes below one more line, the stake goes up a step.** We count
+          how many of those AVWAP lines sit ABOVE today's price (price is "below the line") —
+          each one means that year's buyers are, on average, still underwater or breakeven,
+          which is exactly why the pine script colors that line red.
+        - **Each segment has its own staircase**, from its own floor (₹1,000 / ₹800 / ₹500 the
+          moment even ONE line is breached) up to its own cap (₹12,000 / ₹9,000 / ₹7,000 once
+          price is below ALL {NUM_YEARS} lines). The step size is even: breaching 3 of 6 lines
+          gets you exactly halfway from floor to cap.
+        - **Budget fit**: if every active segment's target fits in ₹{TOTAL_BUDGET:,.0f}, each
+          gets its own target and any leftover stays uninvested. If targets add up to more
+          (possible since caps can sum past 100%), every active segment is first guaranteed its
+          floor, then the rest is split in proportion to how many rungs each has climbed past
+          its floor — so segments breaching more lines still win priority on scarce rupees.
+        - **Avg Discount %** (shown per card) is informational only — it tells you HOW deep the
+          breached lines are on average, but doesn't drive the allocation itself; the step count
+          does. If you'd rather blend depth into the score too (closer to the "confluence score"
+          version), that's a one-line change.
         """
     )
 
     st.caption(
-        "Note: these are the most liquid NSE-listed ETF proxies for each index "
-        "(NIFTYBEES, JUNIORBEES, MID150BEES). If you invest via direct mutual fund "
-        "plans (e.g. UTI/Motilal) rather than these ETFs, 52-week ranges will track "
-        "closely but not identically to these prices."
+        "⚠️ **Volume caveat**: NIFTYBEES/JUNIORBEES/MID150BEES are ETFs with thinner, spikier "
+        "volume than their underlying indices - the AVWAP falls back to an equal-weight (TWAP) "
+        "average automatically if volume looks unusable for a given anchor. Note: these are the "
+        "most liquid NSE-listed ETF proxies for each index; direct mutual fund NAVs "
+        "(UTI/Motilal) will track closely but not identically."
     )
 else:
     st.error("Unable to load data. Please check your internet connection or try again.")

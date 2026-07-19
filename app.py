@@ -5,11 +5,7 @@ import numpy as np
 
 # Set up page config
 st.set_page_config(page_title="India Index SIP Dashboard", layout="wide")
-st.title("🪜 Yearly-Low AVWAP Staircase Strategy")
-st.caption("Anchors a Volume-Weighted Average Price at each of the last 6 calendar years' lowest price "
-           "(same anchoring rule as the 'Yearly-Low AVWAPs' TradingView indicator) — every additional line "
-           "price is currently below bumps your monthly ₹20,000 allocation up a step, toward each segment's "
-           "cap.")
+st.title("Yearly-Low AVWAP Staircase Strategy")
 
 # Index -> most liquid NSE-listed ETF proxy (raw indices aren't directly tradable)
 INDEX_ETFS = {
@@ -291,42 +287,5 @@ if not raw_df.empty:
                                "multiple deeply-discounted segments at once (see the allocation section below).")
             else:
                 st.caption("No yearly-low anchors could be detected for this index.")
-
-    st.divider()
-    st.subheader("📌 How the yearly-low AVWAP staircase works")
-    st.markdown(
-        f"""
-        - **Anchors**: for each of the last **{NUM_YEARS} calendar years** (this year back
-          through {NUM_YEARS - 1} years ago), find that year's single lowest price and the
-          first bar that touched it — exactly the anchoring rule used by the "Yearly-Low
-          AVWAPs" indicator. Each anchor gets its own Volume-Weighted Average Price computed
-          from that bar all the way to today.
-        - **Every time price goes below one more line, the stake goes up a step.** We count
-          how many of those AVWAP lines sit ABOVE today's price (price is "below the line") —
-          each one means that year's buyers are, on average, still underwater or breakeven,
-          which is exactly why the pine script colors that line red.
-        - **Each segment has its own staircase**, from its own floor (₹1,000 / ₹800 / ₹500 the
-          moment even ONE line is breached) up to its own cap (₹12,000 / ₹9,000 / ₹7,000 once
-          price is below ALL {NUM_YEARS} lines). The step size is even: breaching 3 of 6 lines
-          gets you exactly halfway from floor to cap.
-        - **Budget fit**: if every active segment's target fits in ₹{TOTAL_BUDGET:,.0f}, each
-          gets its own target and any leftover stays uninvested. If targets add up to more
-          (possible since caps can sum past 100%), every active segment is first guaranteed its
-          floor, then the rest is split in proportion to how many rungs each has climbed past
-          its floor — so segments breaching more lines still win priority on scarce rupees.
-        - **Avg Discount %** (shown per card) is informational only — it tells you HOW deep the
-          breached lines are on average, but doesn't drive the allocation itself; the step count
-          does. If you'd rather blend depth into the score too (closer to the "confluence score"
-          version), that's a one-line change.
-        """
-    )
-
-    st.caption(
-        "⚠️ **Volume caveat**: NIFTYBEES/JUNIORBEES/MID150BEES are ETFs with thinner, spikier "
-        "volume than their underlying indices - the AVWAP falls back to an equal-weight (TWAP) "
-        "average automatically if volume looks unusable for a given anchor. Note: these are the "
-        "most liquid NSE-listed ETF proxies for each index; direct mutual fund NAVs "
-        "(UTI/Motilal) will track closely but not identically."
-    )
 else:
     st.error("Unable to load data. Please check your internet connection or try again.")
