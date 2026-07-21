@@ -17,14 +17,16 @@ INDEX_ETFS = {
 # ---- Configurable budget parameters ----
 TOTAL_BUDGET = 5000   # ₹ hard cap across all three indices combined, this run
 
-# ---- Per-segment floor + cap (min/max share of budget) ----
+# ---- Per-segment floor + cap ----
 # Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 - encoded as each segment's own
 # floor (what it gets the moment even ONE AVWAP line is breached) and cap (reached once
 # price is below EVERY available line).
+# min_amount is a FLAT ₹ figure (not a % of the budget) - every active segment is
+# guaranteed at least this much, regardless of what TOTAL_BUDGET is set to.
 SEGMENT_CONFIG = {
-    "Nifty Next 50":    {"min_share": 0.05,  "max_share": 0.60},  # ₹1,000 floor .. ₹12,000 cap
-    "Nifty Midcap 150": {"min_share": 0.05,  "max_share": 0.45},  # ₹1,000 floor .. ₹9,000 cap
-    "Nifty 50":         {"min_share": 0.05, "max_share": 0.35},  # ₹1,000 floor .. ₹7,000 cap
+    "Nifty Next 50":    {"min_amount": 1000.0, "max_share": 0.60},  # ₹1,000 floor .. ₹3,000 cap
+    "Nifty Midcap 150": {"min_amount": 1000.0, "max_share": 0.45},  # ₹1,000 floor .. ₹2,250 cap
+    "Nifty 50":         {"min_amount": 1000.0, "max_share": 0.35},  # ₹1,000 floor .. ₹1,750 cap
 }
 
 # ---- Yearly-low AVWAP config (mirrors the "Yearly-Low AVWAPs" Pine Script indicator) ----
@@ -145,18 +147,22 @@ def allocate_budget(df: pd.DataFrame, total_budget: float, segment_config: dict)
     cap - independent of how many lines the OTHER segments have breached. A segment below only
     1 of 6 lines lands near its floor; a segment below all 6 lands at its cap.
 
+    floor_i (segment_config[i]["min_amount"]) is a FLAT ₹ figure, not a % of the budget - every
+    active segment is guaranteed at least this much whenever the budget allows it.
+
     Budget fit:
       - If every active segment's target fits within total_budget, each gets its own target;
         leftover is left uninvested.
       - If targets collectively exceed total_budget, every active segment is first guaranteed
         its own floor, then the remaining money is split in proportion to discretionary need
         (target_i - floor_i) - segments with more lines breached still get priority.
-      - If even the floors alone exceed the budget, floors are scaled down proportionally.
+      - If even the floors alone exceed the budget, floors are scaled down proportionally
+        (this only triggers if TOTAL_BUDGET is set too low to cover every active segment's
+        ₹1,000 floor at once).
     """
     full = df.copy()
-    full["MinShare"] = full["Index"].map(lambda i: segment_config[i]["min_share"])
+    full["MinAllocation"] = full["Index"].map(lambda i: segment_config[i]["min_amount"])
     full["MaxShare"] = full["Index"].map(lambda i: segment_config[i]["max_share"])
-    full["MinAllocation"] = (full["MinShare"] * total_budget).round(2)
     full["MaxAllocation"] = (full["MaxShare"] * total_budget).round(2)
 
     full["Target (₹)"] = 0.0
