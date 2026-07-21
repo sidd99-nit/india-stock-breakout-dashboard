@@ -23,8 +23,8 @@ TOTAL_BUDGET = 5000   # ₹ hard cap across all three indices combined, this run
 # price is below EVERY available line).
 SEGMENT_CONFIG = {
     "Nifty Next 50":    {"min_share": 0.05,  "max_share": 0.60},  # ₹1,000 floor .. ₹12,000 cap
-    "Nifty Midcap 150": {"min_share": 0.04,  "max_share": 0.45},  # ₹800 floor .. ₹9,000 cap
-    "Nifty 50":         {"min_share": 0.025, "max_share": 0.35},  # ₹500 floor .. ₹7,000 cap
+    "Nifty Midcap 150": {"min_share": 0.05,  "max_share": 0.45},  # ₹1,000 floor .. ₹9,000 cap
+    "Nifty 50":         {"min_share": 0.05, "max_share": 0.35},  # ₹1,000 floor .. ₹7,000 cap
 }
 
 # ---- Yearly-low AVWAP config (mirrors the "Yearly-Low AVWAPs" Pine Script indicator) ----
