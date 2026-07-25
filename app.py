@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
+from budget_carry_forward import get_effective_budget, record_leftover, get_history
 
 # Set up page config
 st.set_page_config(page_title="India Index SIP Dashboard", layout="wide")
@@ -15,7 +16,8 @@ INDEX_ETFS = {
 }
 
 # ---- Configurable budget parameters ----
-TOTAL_BUDGET = 5000   # ₹ hard cap across all three indices combined, this run
+BASE_WEEKLY_BUDGET = 5000   # ₹ your flat weekly contribution, BEFORE any carried-forward balance
+CARRY_FORWARD_DB = "india_budget_carry_forward.db"   # SQLite file sitting next to this script
 
 # ---- Per-segment floor + cap ----
 # Priority order: Nifty Next 50 > Midcap 150 > Nifty 50 - encoded as each segment's own
@@ -199,13 +201,21 @@ def allocate_budget(df: pd.DataFrame, total_budget: float, segment_config: dict)
     return full.sort_values("Invest (₹)", ascending=False).reset_index(drop=True)
 
 
+# Resolve this week's effective budget (base + anything carried forward from last run)
+TOTAL_BUDGET, WEEK_KEY, IS_NEW_WEEK = get_effective_budget(CARRY_FORWARD_DB, BASE_WEEKLY_BUDGET)
+
 # Dashboard controls
 col1, col2, col3 = st.columns([1, 1, 4])
 with col1:
     if st.button("🔄 Force Refresh"):
         st.cache_data.clear()
 with col2:
-    st.metric("Total budget", f"₹{TOTAL_BUDGET:,.0f}")
+    carried_in = TOTAL_BUDGET - BASE_WEEKLY_BUDGET
+    st.metric("This week's budget", f"₹{TOTAL_BUDGET:,.0f}",
+              delta=f"+₹{carried_in:,.0f} carried forward" if carried_in > 0.5 else None)
+st.caption(f"📅 Week **{WEEK_KEY}** — base weekly contribution ₹{BASE_WEEKLY_BUDGET:,.0f}"
+           + (f" + ₹{carried_in:,.0f} carried forward from last week(s) = ₹{TOTAL_BUDGET:,.0f} to deploy this run."
+              if carried_in > 0.5 else " (nothing carried forward — last run fully deployed its budget)."))
 
 with st.spinner("Fetching data, anchoring VWAPs at each year's low..."):
     raw_df, anchor_tables, full_history = fetch_and_score(INDEX_ETFS)
@@ -216,6 +226,9 @@ if not raw_df.empty:
     skipped = len(df) - len(buys)
     total_deploy = buys["Invest (₹)"].sum() if not buys.empty else 0.0
     uninvested = max(TOTAL_BUDGET - total_deploy, 0)
+
+    # Persist this week's leftover so next week's run automatically folds it in
+    record_leftover(CARRY_FORWARD_DB, WEEK_KEY, TOTAL_BUDGET, total_deploy)
 
     if buys.empty:
         st.warning("Every index is currently trading above ALL of its yearly-low AVWAP lines. No buys this "
@@ -293,5 +306,20 @@ if not raw_df.empty:
                                "multiple deeply-discounted segments at once (see the allocation section below).")
             else:
                 st.caption("No yearly-low anchors could be detected for this index.")
+
+    st.divider()
+    st.subheader("📅 Weekly carry-forward history")
+    history = get_history(CARRY_FORWARD_DB, limit=12)
+    if history:
+        hist_df = pd.DataFrame(history)
+        hist_df["Effective Budget"] = hist_df["Effective Budget"].map(lambda x: f"₹{x:,.0f}")
+        hist_df["Deployed"] = hist_df["Deployed"].map(lambda x: f"₹{x:,.0f}")
+        hist_df["Leftover"] = hist_df["Leftover"].map(lambda x: f"₹{x:,.0f}")
+        st.dataframe(hist_df, use_container_width=True, hide_index=True)
+        st.caption("Each week's leftover automatically becomes next week's carried-forward addition to "
+                   f"your ₹{BASE_WEEKLY_BUDGET:,.0f} base contribution. Stored locally in "
+                   f"`{CARRY_FORWARD_DB}` next to this script - back it up if you move machines.")
+    else:
+        st.caption("No history yet — this is the first recorded run.")
 else:
     st.error("Unable to load data. Please check your internet connection or try again.")
